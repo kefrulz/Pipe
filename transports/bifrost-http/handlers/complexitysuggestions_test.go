@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +55,12 @@ type suggestionManagerFake struct {
 	draftFloor *float64
 	impact     ComplexitySuggestionImpactReport
 	impactErr  error
+	// started is what an impact check was started with; check answers reads
+	// and cancels of it, and checkErr every call.
+	started      *routing.ComplexityImpactCheckMeta
+	check        routing.ComplexityImpactCheckRecord
+	checkErr     error
+	checkCancels []string
 }
 
 var _ ComplexitySuggestionManager = (*suggestionManagerFake)(nil)
@@ -74,7 +81,30 @@ func (m *suggestionManagerFake) ComplexitySuggestionImpact(_ context.Context, _ 
 }
 
 func (m *suggestionManagerFake) ComplexitySuggestionRouter(routerID string) (string, bool) {
-	return m.version, routerID == "default"
+	return m.version, routerID == "default" || routerID == "decision"
+}
+
+func (m *suggestionManagerFake) StartComplexityImpactCheck(_ context.Context, meta routing.ComplexityImpactCheckMeta) (string, error) {
+	m.started = &meta
+	if m.checkErr != nil {
+		return "", m.checkErr
+	}
+	return "check-1", nil
+}
+
+func (m *suggestionManagerFake) ComplexityImpactCheck(_ context.Context, routerID, checkID string) (routing.ComplexityImpactCheckRecord, error) {
+	if m.checkErr != nil {
+		return routing.ComplexityImpactCheckRecord{}, m.checkErr
+	}
+	if checkID != m.check.ID || routerID != m.check.Meta.RouterID {
+		return routing.ComplexityImpactCheckRecord{}, routing.ErrImpactCheckNotFound
+	}
+	return m.check, nil
+}
+
+func (m *suggestionManagerFake) CancelComplexityImpactCheck(ctx context.Context, routerID, checkID string) (routing.ComplexityImpactCheckRecord, error) {
+	m.checkCancels = append(m.checkCancels, checkID)
+	return m.ComplexityImpactCheck(ctx, routerID, checkID)
 }
 
 func (m *suggestionManagerFake) EstimateComplexitySuggestionRun(_ context.Context, _ string, window time.Duration) (suggestrun.Estimate, error) {
@@ -175,6 +205,20 @@ func suggestionTestRouter() *configstore.ModelRouter {
 	}}
 }
 
+// suggestionDecisionRouter is a saved decision-model router with suggestions
+// on, its SIMPLE tier's examples edited.
+func suggestionDecisionRouter() *configstore.ModelRouter {
+	return &configstore.ModelRouter{ID: "decision", Name: "Decision", ComplexityAnalyzerConfig: configstore.ComplexityAnalyzerConfig{
+		Classifier: configstore.ComplexityClassifierDecision,
+		Keywords:   configstore.ComplexityEditableKeywordConfig{SimpleKeywords: []string{"say hello"}, MediumKeywords: []string{"summarize this"}, ComplexKeywords: []string{"design a system"}},
+		Decision: &configstore.ComplexityDecisionConfig{Criteria: map[string]configstore.ComplexityDecisionTierCriteria{
+			"SIMPLE": {Examples: []string{"Answer a direct everyday question"}},
+		}},
+		Suggestions: &configstore.ComplexitySuggestionsConfig{Enabled: true, Provider: "openai", Model: "gpt-4o-mini",
+			Embedding: &configstore.ComplexitySuggestionsEmbedding{Provider: "openai", Model: "text-embedding-3-small"}},
+	}}
+}
+
 func (s suggestionsConfigStore) GetComplexitySuggestionSchedule(context.Context, string) (*tables.TableComplexitySuggestionSchedule, error) {
 	return s.schedule, nil
 }
@@ -198,7 +242,8 @@ func suggestionHandler(t *testing.T) (*router.Router, *suggestionManagerFake) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ls.Close(ctx) })
 	manager := &suggestionManagerFake{store: ls, texts: map[string]string{"log-1": "where is my refund for order 12"}, version: "bank-v2"}
-	h, err := NewRoutingHandler(manager, suggestionsConfigStore{routers: map[string]*configstore.ModelRouter{"default": suggestionTestRouter()}})
+	h, err := NewRoutingHandler(manager, suggestionsConfigStore{routers: map[string]*configstore.ModelRouter{"default": suggestionTestRouter(), "decision": suggestionDecisionRouter(),
+		"flows": {ID: "flows", Name: "flows", Mode: tables.ModelRouterModeConditional}}})
 	require.NoError(t, err)
 	r := router.New()
 	h.RegisterRoutes(r)
@@ -471,6 +516,9 @@ func TestComplexitySuggestionsWithoutTheRoutingPlugin(t *testing.T) {
 	manager.runErr = routing.ErrComplexitySuggestionsOff
 	code, _ = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/default/suggestions/runs", "")
 	assert.Equal(t, fasthttp.StatusConflict, code, "suggestions switched off stay a conflict")
+	manager.runErr = fmt.Errorf("%w (typesafe/jev-latest)", configstore.ErrComplexitySuggestionsOwnJudge)
+	code, _ = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/default/suggestions/runs", "")
+	assert.Equal(t, fasthttp.StatusConflict, code, "a router judged by its own decision model is a conflict to fix in its settings")
 }
 
 // The list is filtered and paged in the query; the counts cover every status
@@ -624,7 +672,7 @@ func TestComplexitySuggestionsRunWindowAndEstimate(t *testing.T) {
 	code, _ = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/default/suggestions/runs?window=7d", "")
 	require.Equal(t, fasthttp.StatusAccepted, code)
 	assert.Equal(t, []time.Duration{24 * time.Hour, 7 * 24 * time.Hour}, manager.windows)
-	for _, bad := range []string{"0d", "-1h", "soon"} {
+	for _, bad := range []string{"0d", "-1h", "soon", "500ms", "999ms"} {
 		code, _ = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/default/suggestions/runs?window="+bad, "")
 		assert.Equal(t, fasthttp.StatusBadRequest, code, bad)
 	}
@@ -954,4 +1002,251 @@ func TestPriceComplexitySuggestionImpactUsesCurrentTargetsForLive(t *testing.T) 
 	assert.InDelta(t, 30.0, got.LiveCost, 1e-9)
 	assert.InDelta(t, 3.0, got.DraftCost, 1e-9)
 	assert.InDelta(t, 27.0, got.Savings, 1e-9, "moving all three down saves money")
+}
+
+// A decision-model router's impact check is started with its whole draft,
+// trimmed with its tiers in upper case, the sample's size, the window from
+// the query as a replay's, and a few requests of each staged suggestion (at
+// most MaxExamplesImpactFocus in all, each one the caller may read), named by
+// log ID; what the router refuses maps to the status the rest of the API
+// uses.
+func TestComplexityImpactCheckStart(t *testing.T) {
+	r, manager := suggestionHandler(t)
+	ctx := context.Background()
+	var staged []string
+	for i := range 8 {
+		id := fmt.Sprintf("s-%d", i)
+		row := logstore.ComplexitySuggestion{ID: id, RouterID: "decision", Tier: "SIMPLE", Category: "unmatched", RequestCount: 9, EmbeddingSignature: "ns"}
+		require.NoError(t, row.SetPhrases([]string{"phrase " + id}))
+		var logIDs []string
+		for j := range 6 {
+			logID := fmt.Sprintf("%s-log-%d", id, j)
+			manager.texts[logID] = "request " + logID
+			logIDs = append(logIDs, logID)
+		}
+		require.NoError(t, row.SetExampleLogIDs(logIDs))
+		require.NoError(t, manager.store.UpsertComplexitySuggestions(ctx, []logstore.ComplexitySuggestion{row}))
+		staged = append(staged, id)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"examples":       []map[string]string{{"tier": " simple ", "text": "  Check the status of a refund "}},
+		"suggestion_ids": staged,
+		"max_requests":   200,
+		"draft_key":      "draft-7",
+	})
+	require.NoError(t, err)
+	code, body := serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples?window=24h", string(payload))
+	require.Equal(t, fasthttp.StatusAccepted, code, body)
+	assert.Equal(t, "check-1", body["check_id"])
+	started := manager.started
+	require.NotNil(t, started)
+	assert.Equal(t, "decision", started.RouterID)
+	assert.Equal(t, int64(86400), started.WindowSeconds)
+	assert.Equal(t, 200, started.MaxRequests)
+	assert.Equal(t, "draft-7", started.DraftKey)
+	assert.Equal(t, []complexity.SuggestionPhrase{{Tier: "SIMPLE", Text: "Check the status of a refund"}}, started.Examples)
+	require.Len(t, started.FocusLogIDs, suggestrun.MaxExamplesImpactFocus, "a few of each staged suggestion's requests, up to the cap")
+	assert.Equal(t, "s-0-log-0", started.FocusLogIDs[0])
+	assert.Equal(t, "s-1-log-0", started.FocusLogIDs[examplesImpactPerSuggestion], "each staged suggestion gets its share")
+
+	// Without staged suggestions, or a size, the whole window is checked.
+	code, body = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples", `{"examples":[{"tier":"COMPLEX","text":"Plan a migration across several services"}]}`)
+	require.Equal(t, fasthttp.StatusAccepted, code, body)
+	assert.Empty(t, manager.started.FocusLogIDs)
+	assert.Zero(t, manager.started.MaxRequests)
+
+	tooMany, err := json.Marshal(map[string]any{"examples": []map[string]string{{"tier": "SIMPLE", "text": "x"}}, "suggestion_ids": make([]string, maxComplexityExamplesImpactSuggestions+1)})
+	require.NoError(t, err)
+	for name, payload := range map[string]string{
+		"nothing drafted":      `{"examples":[]}`,
+		"too many suggestions": string(tooMany),
+		"not json":             `{`,
+	} {
+		code, _ := serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples", payload)
+		assert.Equal(t, fasthttp.StatusBadRequest, code, name)
+	}
+	code, _ = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples?window=abc", `{"examples":[{"tier":"SIMPLE","text":"x"}]}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, code, "a window that does not parse")
+	manager.started = nil
+	code, _ = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples?window=500ms", `{"examples":[{"tier":"SIMPLE","text":"x"}]}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, code, "a window under a second, which would read as no window")
+	assert.Nil(t, manager.started)
+
+	// Every staged suggestion is looked up, also past the point where the
+	// requests of the ones before it filled the focus.
+	missing, err := json.Marshal(map[string]any{"examples": []map[string]string{{"tier": "SIMPLE", "text": "x"}}, "suggestion_ids": append(slices.Clone(staged), "missing")})
+	require.NoError(t, err)
+	code, _ = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples", string(missing))
+	assert.Equal(t, fasthttp.StatusNotFound, code, "a missing suggestion named after the focus is full")
+
+	// Suggestions that share their requests take a focus slot once per
+	// request, so a later suggestion's own requests still get in.
+	var sharing []string
+	for i := range 6 {
+		id := fmt.Sprintf("shared-%d", i)
+		logIDs := []string{"shared-log-0", "shared-log-1", "shared-log-2", "shared-log-3"}
+		if i == 5 {
+			logIDs = []string{"own-log-0", "own-log-1"}
+		}
+		for _, logID := range logIDs {
+			manager.texts[logID] = "request " + logID
+		}
+		row := logstore.ComplexitySuggestion{ID: id, RouterID: "decision", Tier: "SIMPLE", Category: "unmatched", RequestCount: 9, EmbeddingSignature: "ns"}
+		require.NoError(t, row.SetPhrases([]string{"phrase " + id}))
+		require.NoError(t, row.SetExampleLogIDs(logIDs))
+		require.NoError(t, manager.store.UpsertComplexitySuggestions(ctx, []logstore.ComplexitySuggestion{row}))
+		sharing = append(sharing, id)
+	}
+	shared, err := json.Marshal(map[string]any{"examples": []map[string]string{{"tier": "SIMPLE", "text": "x"}}, "suggestion_ids": sharing})
+	require.NoError(t, err)
+	code, body = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples", string(shared))
+	require.Equal(t, fasthttp.StatusAccepted, code, body)
+	assert.Equal(t, []string{"shared-log-0", "shared-log-1", "shared-log-2", "shared-log-3", "own-log-0", "own-log-1"}, manager.started.FocusLogIDs)
+	code, _ = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples", `{"examples":[{"tier":"SIMPLE","text":"x"}],"suggestion_ids":["missing"]}`)
+	assert.Equal(t, fasthttp.StatusNotFound, code, "a staged suggestion that does not exist")
+	for _, tc := range []struct {
+		err  error
+		code int
+	}{
+		{routing.ErrComplexitySuggestionExamplesOnly, fasthttp.StatusConflict},
+		{routing.ErrComplexitySuggestionsOff, fasthttp.StatusConflict},
+		{routing.ErrComplexitySuggestionWindow, fasthttp.StatusBadRequest},
+		{routing.ErrImpactCheckSize, fasthttp.StatusBadRequest},
+		{suggestrun.ErrInvalidPhraseTest, fasthttp.StatusBadRequest},
+		{complexity.ErrNoDecisionEmbedding, fasthttp.StatusConflict},
+		{routing.ErrImpactCheckJobsUnavailable, fasthttp.StatusServiceUnavailable},
+		{routing.ErrDecisionRequestExecutorNotConfigured, fasthttp.StatusServiceUnavailable},
+		{complexity.ErrNoCaptureStore, fasthttp.StatusServiceUnavailable},
+		{routing.ErrEmbeddingRequestExecutorNotConfigured, fasthttp.StatusServiceUnavailable},
+		{routing.ErrUnknownComplexityRouter, fasthttp.StatusServiceUnavailable},
+		{errors.New("job store down"), fasthttp.StatusInternalServerError},
+	} {
+		manager.checkErr = tc.err
+		code, body := serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples", `{"examples":[{"tier":"SIMPLE","text":"x"}]}`)
+		assert.Equal(t, tc.code, code, "%v: %v", tc.err, body)
+	}
+}
+
+// A check is read with its progress and, once it ends, its report, whose
+// requests' text is read then, within the reader's scope: a request the
+// reader cannot read shows no text. A check is cancelled through its router;
+// another router's, or one that does not exist, is not found.
+func TestComplexityImpactCheckReadAndCancel(t *testing.T) {
+	r, manager := suggestionHandler(t)
+	manager.texts["log-a"] = "where is my refund"
+	manager.texts["log-f"] = "refund for order 9"
+	report := ComplexitySuggestionExamplesImpactReport{
+		ComplexitySuggestionImpactReport: ComplexitySuggestionImpactReport{Requests: 80, Total: 400, ChangedCount: 2,
+			Changed:   []ComplexityImpactChange{{ImpactChange: suggestrun.ImpactChange{LogID: "log-a", From: "COMPLEX", To: "SIMPLE"}}, {ImpactChange: suggestrun.ImpactChange{LogID: "log-hidden", From: "COMPLEX", To: "SIMPLE"}}},
+			Attention: []ComplexityImpactAttention{}},
+		Focus:      []suggestrun.TestedRequest{{LogID: "log-f", Current: suggestrun.DecisionRouting{Tier: "COMPLEX"}, With: suggestrun.DecisionRouting{Tier: "SIMPLE"}, Changed: true}},
+		TestCost:   0.02,
+		Unanswered: 3,
+	}
+	encoded, err := json.Marshal(report)
+	require.NoError(t, err)
+	completed := time.Now()
+	manager.check = routing.ComplexityImpactCheckRecord{ID: "check-1", Status: "completed", CompletedAt: &completed, Meta: routing.ComplexityImpactCheckMeta{
+		RouterID: "decision", MaxRequests: 80, WindowSeconds: 86400, DraftKey: "draft-7", Stage: routing.ImpactCheckStagePricing, Total: 400, ToAsk: 80, Asked: 80, Cost: 0.02, Report: encoded,
+	}}
+
+	code, body := serve(t, r, fasthttp.MethodGet, "/api/routing/model-routers/decision/suggestions/impact-examples/check-1", "")
+	require.Equal(t, fasthttp.StatusOK, code, body)
+	assert.Equal(t, "check-1", body["id"])
+	assert.Equal(t, "succeeded", body["status"])
+	assert.Equal(t, "draft-7", body["draft_key"])
+	assert.Equal(t, 80.0, body["asked"])
+	assert.Equal(t, 80.0, body["to_ask"])
+	got := body["report"].(map[string]any)
+	assert.Equal(t, 400.0, got["total"])
+	assert.Equal(t, 3.0, got["unanswered"], "sampled requests the decision model did not answer")
+	changed := got["changed"].([]any)
+	assert.Equal(t, "where is my refund", changed[0].(map[string]any)["text"], "text is read when the report is")
+	assert.Nil(t, changed[1].(map[string]any)["text"], "a request the reader cannot read shows none")
+	assert.Equal(t, "refund for order 9", got["focus"].([]any)[0].(map[string]any)["text"])
+
+	for status, want := range map[string]string{"pending": "queued", "running": "running", "failed": "failed", "cancelled": "cancelled"} {
+		manager.check.Status, manager.check.Meta.Report = status, nil
+		code, body = serve(t, r, fasthttp.MethodGet, "/api/routing/model-routers/decision/suggestions/impact-examples/check-1", "")
+		require.Equal(t, fasthttp.StatusOK, code, body)
+		assert.Equal(t, want, body["status"])
+		assert.Nil(t, body["report"], "no report before a check ends")
+	}
+	manager.check.Status, manager.check.LastError, manager.check.Meta.Error = "failed", "decision model down", ""
+	_, body = serve(t, r, fasthttp.MethodGet, "/api/routing/model-routers/decision/suggestions/impact-examples/check-1", "")
+	assert.Equal(t, "decision model down", body["error"], "the job's error when the check recorded none")
+
+	code, _ = serve(t, r, fasthttp.MethodGet, "/api/routing/model-routers/default/suggestions/impact-examples/check-1", "")
+	assert.Equal(t, fasthttp.StatusNotFound, code, "another router's check")
+	code, _ = serve(t, r, fasthttp.MethodGet, "/api/routing/model-routers/decision/suggestions/impact-examples/missing", "")
+	assert.Equal(t, fasthttp.StatusNotFound, code)
+
+	manager.check.Status = "cancelled"
+	code, body = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples/check-1/cancel", "")
+	require.Equal(t, fasthttp.StatusOK, code, body)
+	assert.Equal(t, "cancelled", body["status"])
+	assert.Equal(t, []string{"check-1"}, manager.checkCancels)
+	code, _ = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/default/suggestions/impact-examples/check-1/cancel", "")
+	assert.Equal(t, fasthttp.StatusNotFound, code)
+	manager.checkErr = routing.ErrImpactCheckJobsUnavailable
+	code, _ = serve(t, r, fasthttp.MethodGet, "/api/routing/model-routers/decision/suggestions/impact-examples/check-1", "")
+	assert.Equal(t, fasthttp.StatusServiceUnavailable, code)
+
+	// A conditional router has no classifier, so it has no checks to read or
+	// cancel; an unknown router has none either.
+	for _, path := range []string{"/api/routing/model-routers/flows/suggestions/impact-examples/chk-1", "/api/routing/model-routers/flows/suggestions/impact-examples/chk-1/cancel"} {
+		method := fasthttp.MethodGet
+		if strings.HasSuffix(path, "/cancel") {
+			method = fasthttp.MethodPost
+		}
+		code, body := serve(t, r, method, path, "")
+		assert.Equal(t, fasthttp.StatusBadRequest, code, "%s %s: %v", method, path, body)
+		code, _ = serve(t, r, method, strings.Replace(path, "/flows/", "/nowhere/", 1), "")
+		assert.Equal(t, fasthttp.StatusNotFound, code, "%s %s on an unknown router", method, path)
+	}
+}
+
+// A decision-model router's suggestions are examples: accepting adds them to
+// its decision guidance (a tier never edited keeping its shipped examples),
+// not to the phrase bank; an impact replay is refused before the draft is
+// built, since a phrase bank has nothing to say about it; and a run or
+// estimate the router cannot make yet answers as the rest of the API does.
+func TestComplexitySuggestionsForADecisionRouter(t *testing.T) {
+	r, manager := suggestionHandler(t)
+	code, body := serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/phrases",
+		`{"phrases":{"SIMPLE":["Check the status of a refund"],"COMPLEX":["Plan a migration across several services"]}}`)
+	require.Equal(t, fasthttp.StatusOK, code, body)
+	saved := body["router"].(map[string]any)
+	criteria := saved["decision"].(map[string]any)["criteria"].(map[string]any)
+	assert.Equal(t, []any{"Answer a direct everyday question", "Check the status of a refund"}, criteria["SIMPLE"].(map[string]any)["examples"])
+	complexExamples := criteria["COMPLEX"].(map[string]any)["examples"].([]any)
+	assert.Len(t, complexExamples, len(configstore.DefaultComplexityDecisionGuidance().Criteria["COMPLEX"].Examples)+1, "the shipped examples are kept")
+	assert.Equal(t, "Plan a migration across several services", complexExamples[len(complexExamples)-1])
+	assert.Equal(t, []any{"say hello"}, saved["keywords"].(map[string]any)["simple_keywords"], "the phrase bank is untouched")
+	assert.Equal(t, 1, manager.reloads["decision"])
+
+	code, body = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/phrases", `{"phrases":{"MEDIUM":["Check the status of a refund"]}}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, code, "an example another tier has: %v", body)
+
+	manager.impactErr = nil
+	manager.draft = nil
+	code, body = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact", `{"phrases":{"SIMPLE":["x"]}}`)
+	assert.Equal(t, fasthttp.StatusConflict, code, body)
+	assert.Contains(t, errorText(body), "for semantic routers")
+	assert.Nil(t, manager.draft, "the replay is never asked for")
+
+	for _, tc := range []struct {
+		err  error
+		code int
+	}{
+		{complexity.ErrNoDecisionEmbedding, fasthttp.StatusConflict},
+		{routing.ErrEmbeddingRequestExecutorNotConfigured, fasthttp.StatusServiceUnavailable},
+		{routing.ErrComplexitySuggestionsClassifier, fasthttp.StatusConflict},
+	} {
+		manager.runErr, manager.estimateErr = tc.err, tc.err
+		code, body := serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/runs", "")
+		assert.Equal(t, tc.code, code, "run: %v: %v", tc.err, body)
+		code, body = serve(t, r, fasthttp.MethodGet, "/api/routing/model-routers/decision/suggestions/runs/estimate", "")
+		assert.Equal(t, tc.code, code, "estimate: %v: %v", tc.err, body)
+	}
 }

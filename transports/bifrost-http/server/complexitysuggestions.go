@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 
@@ -18,10 +19,6 @@ import (
 	"github.com/maximhq/bifrost/plugins/routing/complexity/suggestrun"
 )
 
-// maxComplexitySuggestionTexts bounds the logs one text read opens: a
-// cluster shows the model at most a dozen requests.
-const maxComplexitySuggestionTexts = 64
-
 // complexitySuggestionTexts reads back the text the semantic router embedded
 // for captured requests, from their logs. A log that is gone, or that hides
 // its content, gives no text, so its request never reaches the suggestion
@@ -29,8 +26,8 @@ const maxComplexitySuggestionTexts = 64
 // object storage, and never back for a hidden one.
 func complexitySuggestionTexts(store logstore.LogStore) routing.ComplexitySuggestionTexts {
 	return func(ctx context.Context, logIDs []string, messageHistoryCount int) (map[string]string, error) {
-		if len(logIDs) > maxComplexitySuggestionTexts {
-			logIDs = logIDs[:maxComplexitySuggestionTexts]
+		if len(logIDs) > routing.ComplexitySuggestionTextsPerRead {
+			logIDs = logIDs[:routing.ComplexitySuggestionTextsPerRead]
 		}
 		texts := make(map[string]string, len(logIDs))
 		for _, id := range logIDs {
@@ -111,6 +108,8 @@ func (s *BifrostHTTPServer) registerComplexitySuggestionsJob(runner *sidekiq.Run
 		return routingPlugin.RunComplexitySuggestionsJob(ctx, job, progress)
 	})
 	runner.RegisterSummarizer(routing.ComplexitySuggestionsJobKind, routing.SummarizeComplexitySuggestionsJob)
+	runner.Register(routing.ComplexityImpactCheckJobKind, s.runComplexityImpactCheck)
+	runner.RegisterRetention(routing.ComplexityImpactCheckJobKind, routing.ComplexityImpactCheckRetention)
 }
 
 // ComplexitySuggestionStore is where phrase suggestions and their runs are
@@ -145,8 +144,8 @@ func (s *BifrostHTTPServer) ComplexitySuggestionTexts(ctx context.Context, route
 	}
 	read := complexitySuggestionTexts(s.Config.LogsStore)
 	texts := make(map[string]string, len(unique))
-	for start := 0; start < len(unique); start += maxComplexitySuggestionTexts {
-		batch, err := read(ctx, unique[start:min(start+maxComplexitySuggestionTexts, len(unique))], historyCount)
+	for start := 0; start < len(unique); start += routing.ComplexitySuggestionTextsPerRead {
+		batch, err := read(ctx, unique[start:min(start+routing.ComplexitySuggestionTextsPerRead, len(unique))], historyCount)
 		if err != nil {
 			return nil, err
 		}
@@ -319,4 +318,86 @@ func (s *BifrostHTTPServer) complexityImpactPrice(provider, model string, prompt
 	}
 	usage := &schemas.BifrostLLMUsage{PromptTokens: int(promptTokens), CompletionTokens: int(completionTokens), TotalTokens: int(promptTokens + completionTokens)}
 	return catalog.CalculateCostForUsage(usage, schemas.ModelProvider(provider), model, schemas.ChatCompletionRequest, nil), true
+}
+
+// StartComplexityImpactCheck queues an impact check of one decision-model
+// router's draft.
+func (s *BifrostHTTPServer) StartComplexityImpactCheck(ctx context.Context, meta routing.ComplexityImpactCheckMeta) (string, error) {
+	routingPlugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return "", routing.ErrComplexitySuggestionsOff
+	}
+	return routingPlugin.StartComplexityImpactCheck(ctx, meta)
+}
+
+// ComplexityImpactCheck reads one router's impact check.
+func (s *BifrostHTTPServer) ComplexityImpactCheck(ctx context.Context, routerID, checkID string) (routing.ComplexityImpactCheckRecord, error) {
+	routingPlugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return routing.ComplexityImpactCheckRecord{}, routing.ErrImpactCheckJobsUnavailable
+	}
+	return routingPlugin.ComplexityImpactCheck(ctx, routerID, checkID)
+}
+
+// CancelComplexityImpactCheck stops one router's queued or running impact
+// check.
+func (s *BifrostHTTPServer) CancelComplexityImpactCheck(ctx context.Context, routerID, checkID string) (routing.ComplexityImpactCheckRecord, error) {
+	routingPlugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return routing.ComplexityImpactCheckRecord{}, routing.ErrImpactCheckJobsUnavailable
+	}
+	return routingPlugin.CancelComplexityImpactCheck(ctx, routerID, checkID)
+}
+
+// runComplexityImpactCheck runs a queued impact check and prices what it
+// found as a replay's changes are priced: each changed request's logged
+// tokens at its tier's model before and after. The report is stored in the
+// check's job without any request's text, which is read when the check is.
+func (s *BifrostHTTPServer) runComplexityImpactCheck(ctx context.Context, job tables.TableSidekiqJob, progress sidekiq.ProgressFunc) (string, error) {
+	routingPlugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return job.Metadata, fmt.Errorf("the routing plugin was not loaded when the check started")
+	}
+	impact, window, meta, err := routingPlugin.RunComplexityImpactCheckJob(ctx, job, progress)
+	if err != nil {
+		encoded, _ := sonic.MarshalString(meta)
+		return encoded, err
+	}
+	var usage []logstore.ComplexityReplayUsage
+	if store := s.ComplexitySuggestionStore(); store != nil && len(impact.Changed) > 0 {
+		ids := make([]string, len(impact.Changed))
+		for i, c := range impact.Changed {
+			ids[i] = c.LogID
+		}
+		if usage, err = store.ListComplexityReplayUsage(ctx, ids); err != nil {
+			return failComplexityImpactCheck(meta, err)
+		}
+	}
+	models, err := complexityImpactModels(ctx, s.complexityImpactRouters(), meta.RouterID)
+	if err != nil {
+		return failComplexityImpactCheck(meta, err)
+	}
+	report := handlers.ComplexitySuggestionExamplesImpactReport{
+		ComplexitySuggestionImpactReport: handlers.PriceComplexitySuggestionImpact(impact.Impact, window, usage, models,
+			handlers.MemoizeComplexityImpactPrice(s.complexityImpactPrice), nil),
+		Focus: impact.Focus, TestCost: impact.Cost, Unanswered: impact.Unanswered,
+	}
+	for i := range report.Focus {
+		report.Focus[i].Text = ""
+	}
+	if meta.Report, err = sonic.Marshal(report); err != nil {
+		return failComplexityImpactCheck(meta, err)
+	}
+	encoded, err := sonic.MarshalString(meta)
+	if err != nil {
+		return job.Metadata, err
+	}
+	return encoded, nil
+}
+
+// failComplexityImpactCheck ends a check with its error recorded in its metadata.
+func failComplexityImpactCheck(meta routing.ComplexityImpactCheckMeta, err error) (string, error) {
+	meta.Error = err.Error()
+	encoded, _ := sonic.MarshalString(meta)
+	return encoded, err
 }
