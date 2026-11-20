@@ -19,7 +19,15 @@ import SuggestionGroupsTable, { GroupList } from "./suggestionGroupsTable";
 import SuggestionImpactCheckView from "./suggestionImpactCheckView";
 import SuggestionImpactView from "./suggestionImpactView";
 import SuggestionRunCard from "./suggestionRunCard";
-import { combinedRefusal, runInProgress, StagedSuggestion, StageResult, StagingRefusal, SuggestionKind } from "./suggestions.utils";
+import {
+	refusalMessage,
+	runInProgress,
+	StagedSuggestion,
+	StageResult,
+	StagingList,
+	StagingRefusal,
+	SuggestionKind,
+} from "./suggestions.utils";
 
 interface Props {
 	// The router these suggestions belong to.
@@ -180,7 +188,7 @@ export default function SuggestionsTab({
 		// the lists or the draft, or the lists are full. Said, not dropped
 		// silently, since they stay pending.
 		let skipped = 0;
-		const refusals: StagingRefusal[] = [];
+		const refusals: { refusal: StagingRefusal; list: StagingList | null }[] = [];
 		for (const group of groups) {
 			const tier = tierOf(group);
 			if (!tier) continue;
@@ -188,23 +196,11 @@ export default function SuggestionsTab({
 			if (result.added > 0) added.push(group.id);
 			else {
 				skipped++;
-				if (result.refusal) refusals.push(result.refusal);
+				if (result.refusal) refusals.push({ refusal: result.refusal, list: result.list });
 			}
 		}
 		if (added.length === 0) {
-			const examples = kind === "examples";
-			const refusal = combinedRefusal(refusals);
-			const message =
-				refusal === "notReady"
-					? t("stagingNotReady")
-					: refusal === "atCap"
-						? examples
-							? t("atCapExamples")
-							: t("atCap")
-						: examples
-							? t("alreadyInExamples")
-							: t("alreadyInBank");
-			toast.info(message, TOAST_POSITION);
+			toast.info(t(refusalMessage(kind, refusals)), TOAST_POSITION);
 			return;
 		}
 		toast.success(t("acceptedGroups", { count: added.length }), {

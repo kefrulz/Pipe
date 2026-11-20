@@ -6,7 +6,7 @@ import { getLocale } from "@/lib/i18n";
 import { ChevronDown, LoaderCircle } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { DEFAULT_IMPACT_SAMPLE, impactCheckSize, MAX_IMPACT_REQUESTS } from "./suggestions.utils";
+import { DEFAULT_IMPACT_SAMPLE, draftBarAction, impactCheckSize, MAX_IMPACT_REQUESTS } from "./suggestions.utils";
 
 interface Props {
 	// Groups accepted from Suggestions and staged in the draft.
@@ -22,6 +22,9 @@ interface Props {
 	testable?: boolean;
 	// Whether the impact of the draft is what is on screen.
 	onImpact: boolean;
+	// Whether anything staged is of the kind the current classifier tests;
+	// without it there is nothing to review, and the draft is applied as is.
+	reviewable?: boolean;
 	canSave: boolean;
 	isSaving: boolean;
 	// Why the last save failed, shown beside the actions that started it.
@@ -40,12 +43,15 @@ interface Props {
 // SuggestionsDraftBar stays at the foot of a router's page while groups
 // accepted from Suggestions wait in the draft: they can be thrown away, their
 // impact reviewed, and, from the review, applied with the rest of the draft.
+// With nothing staged that the current classifier can review, Apply is
+// offered directly.
 export default function SuggestionsDraftBar({
 	groups,
 	testsExamples = false,
 	startingCheck = false,
 	testable = true,
 	onImpact,
+	reviewable = true,
 	canSave,
 	isSaving,
 	error,
@@ -57,6 +63,7 @@ export default function SuggestionsDraftBar({
 	onApply,
 }: Props) {
 	const { t } = useTranslation("models", { keyPrefix: "routing.complexityUi.suggestions.draftBar" });
+	const action = draftBarAction({ onImpact, reviewable });
 	return (
 		<div
 			className="bg-card flex flex-wrap items-center gap-x-3 gap-y-2 rounded-sm border px-4 py-2.5 shadow-sm"
@@ -77,7 +84,7 @@ export default function SuggestionsDraftBar({
 				>
 					{t("discard")}
 				</Button>
-				{onImpact ? (
+				{action === "apply" ? (
 					<Button
 						type="button"
 						size="sm"
@@ -96,7 +103,7 @@ export default function SuggestionsDraftBar({
 					</Button>
 				)}
 			</div>
-			{!testable && !onImpact && (
+			{!testable && action === "review" && (
 				<p className="text-muted-foreground w-full text-xs" data-testid="complexity-suggestions-draft-save-classifier">
 					{t("saveClassifierToTest")}
 				</p>

@@ -89,7 +89,7 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 		void setSuggestionsView(null);
 	}, [applyFrom, config.saveCount, setSuggestionsView]);
 	// A decision-model router's draft is checked by a job the draft bar starts.
-	const impactCheck = useImpactCheckStart(routerId, config.staging.active);
+	const impactCheck = useImpactCheckStart(routerId, config.staging.forKind);
 
 	if (isLoading && !data) {
 		return (
@@ -256,7 +256,7 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 							enabled={Boolean(data.suggestions?.enabled)}
 							lookbackDays={data.suggestions?.lookback_days ?? config.live.suggestions.lookback_days}
 							kind={suggestionKind}
-							staged={config.staging.active}
+							staged={config.staging.forKind}
 							tierCounts={tierCounts}
 							// The similarity cutoff and the capture status are the semantic
 							// classifier's: a decision-model router has neither.
@@ -279,11 +279,12 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 
 			{showSuggestions && config.staging.active.length > 0 && (
 				<SuggestionsDraftBar
-					groups={config.staging.active.length}
+					groups={config.staging.groups}
 					testsExamples={suggestionKind === "examples"}
 					startingCheck={impactCheck.starting}
 					testable={draftTestable(suggestionKind, data.classifier)}
 					onImpact={currentTab === "suggestions" && suggestionsView === "impact"}
+					reviewable={config.staging.forKind.length > 0}
 					canSave={config.canSave}
 					isSaving={config.isSaving}
 					error={config.submitError}
