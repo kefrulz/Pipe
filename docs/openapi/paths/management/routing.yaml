@@ -1295,11 +1295,11 @@ complexity-impact-checks:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Check what a decision-model router's draft would do to recent traffic
     description: |
-      The decision-model router's counterpart of the impact replay. Starts a check that asks the router's decision model about the window's requests, each twice (with the router's guidance as it is and with the draft's examples added), and reports what the replay reports: each tier's request count on both sides, the requests that change tier, and what the change would save, priced as a replay prices it. The router is not changed: the draft is kept only with the check's record. A window that reaches back before the router captured requests is first filled from its logs.
+      The decision-model router's counterpart of the impact replay. Starts a check that asks the router's decision model about the window's requests, each twice (with the router's guidance as it is and with the draft's examples and signals added), and reports what the replay reports: each tier's request count on both sides, the requests that change tier, and what the change would save, priced as a replay prices it. The router is not changed: the draft is kept only with the check's record. A window that reaches back before the router captured requests is first filled from its logs.
 
       `max_requests` asks about a uniform sample of the window, scaled to the whole window as a sampled replay is; 0 asks about every request, up to 10,000. Every request is two decision-model calls when both are answered the first time; a call that fails is made once more, so a request takes up to four, and a request the decision model still does not answer is left out of the check and counted in the report's `unanswered`. So the check runs as a job: this call answers 202 with its id, and the check is read with the get endpoint, which reports its progress and, once it succeeded, its report. Checks of one router run one at a time, in the order started. Its record is kept for a day after it ends.
 
-      The draft is checked as saving it would check it: an example another tier has, one past 300 characters, or a tier past 60 examples is 400. A semantic router answers 409; its draft is checked with the free impact replay.
+      The draft is checked as saving it would check it: an example or signal another tier has, one past 300 characters, or a tier past 60 examples or 30 signals is 400. A semantic router answers 409; its draft is checked with the free impact replay.
     tags:
       - Routing
     security:
@@ -1333,7 +1333,7 @@ complexity-impact-checks:
             schema:
               $ref: '../../schemas/management/governance.yaml#/ComplexityImpactCheckStarted'
       '400':
-        description: An empty draft, an example another tier has or past 300 characters, a tier past 60 examples, more than 200 suggestions, a max_requests outside 0 to 10,000, a draft_key past 128 characters, a window that is not a duration, is under a second or is longer than the lookback, or a conditional router, which has no classifier
+        description: An empty draft, an example or signal another tier has or past 300 characters, a tier past 60 examples or 30 signals, more than 200 suggestions, a max_requests outside 0 to 10,000, a draft_key past 128 characters, a window that is not a duration, is under a second or is longer than the lookback, or a conditional router, which has no classifier
         content:
           application/json:
             schema:

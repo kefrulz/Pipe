@@ -1030,6 +1030,7 @@ func TestComplexityImpactCheckStart(t *testing.T) {
 	}
 	payload, err := json.Marshal(map[string]any{
 		"examples":       []map[string]string{{"tier": " simple ", "text": "  Check the status of a refund "}},
+		"signals":        []map[string]string{{"tier": "medium", "text": " Weigh a few dependent steps "}},
 		"suggestion_ids": staged,
 		"max_requests":   200,
 		"draft_key":      "draft-7",
@@ -1045,20 +1046,24 @@ func TestComplexityImpactCheckStart(t *testing.T) {
 	assert.Equal(t, 200, started.MaxRequests)
 	assert.Equal(t, "draft-7", started.DraftKey)
 	assert.Equal(t, []complexity.SuggestionPhrase{{Tier: "SIMPLE", Text: "Check the status of a refund"}}, started.Examples)
+	assert.Equal(t, []complexity.SuggestionPhrase{{Tier: "MEDIUM", Text: "Weigh a few dependent steps"}}, started.Signals)
 	require.Len(t, started.FocusLogIDs, suggestrun.MaxExamplesImpactFocus, "a few of each staged suggestion's requests, up to the cap")
 	assert.Equal(t, "s-0-log-0", started.FocusLogIDs[0])
 	assert.Equal(t, "s-1-log-0", started.FocusLogIDs[examplesImpactPerSuggestion], "each staged suggestion gets its share")
 
-	// Without staged suggestions, or a size, the whole window is checked.
-	code, body = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples", `{"examples":[{"tier":"COMPLEX","text":"Plan a migration across several services"}]}`)
+	// Without staged suggestions, or a size, the whole window is checked; a
+	// draft of signals alone is checked as one of examples is.
+	code, body = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples", `{"signals":[{"tier":"COMPLEX","text":"Weigh competing constraints"}]}`)
 	require.Equal(t, fasthttp.StatusAccepted, code, body)
 	assert.Empty(t, manager.started.FocusLogIDs)
 	assert.Zero(t, manager.started.MaxRequests)
+	assert.Empty(t, manager.started.Examples)
+	assert.Equal(t, []complexity.SuggestionPhrase{{Tier: "COMPLEX", Text: "Weigh competing constraints"}}, manager.started.Signals)
 
 	tooMany, err := json.Marshal(map[string]any{"examples": []map[string]string{{"tier": "SIMPLE", "text": "x"}}, "suggestion_ids": make([]string, maxComplexityExamplesImpactSuggestions+1)})
 	require.NoError(t, err)
 	for name, payload := range map[string]string{
-		"nothing drafted":      `{"examples":[]}`,
+		"nothing drafted":      `{"examples":[],"signals":[]}`,
 		"too many suggestions": string(tooMany),
 		"not json":             `{`,
 	} {
