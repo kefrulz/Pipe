@@ -852,3 +852,25 @@ div.content-container:has(.no-border-parent) #trial-notification-banner {
 [data-radix-popper-content-wrapper]:has(> [data-slot="tooltip-content"].pointer-events-none) {
 	pointer-events: none;
 }
+/* Pipe for macOS. Leave semantic warning, error and provider colors intact. */
+:root.dark {
+ --background:#0b0c0c; --foreground:#edf3ef;
+ --card:#111313; --card-foreground:#edf3ef;
+ --popover:#181b1a; --popover-foreground:#f3f7f5;
+ --primary:#44d698; --primary-foreground:#06160f;
+ --secondary:#202421; --secondary-foreground:#f1f5f2;
+ --muted:#191c1b; --muted-foreground:#a1aba6;
+ --accent:#173429; --accent-foreground:#84eaba;
+ --border:#292e2b; --input:#343b37; --ring:#44d698;
+ --sidebar:#0e1010; --sidebar-foreground:#e3eae6;
+ --sidebar-primary:#44d698; --sidebar-primary-foreground:#07170e;
+ --sidebar-accent:#143427; --sidebar-accent-foreground:#6fe6ae;
+ --sidebar-border:#262b28; --sidebar-ring:#44d698;
+ --chart-success:#44d698; --chart-success-ink:#72ebb5; --chart-track:#242b27;
+ --chart-seq-1:#83efc0; --chart-seq-2:#44d698; --chart-seq-3:#26ae78;
+ --chart-seq-4:#14865a; --chart-seq-5:#12533d;
+ --chart-cat-1:#44d698; --chart-token-input:#44d698;
+ --font-geist-sans:-apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+}
+.dark [data-sidebar="menu-button"][data-active="true"] {background:#143427;color:#75e7b0}
+.dark ::selection {background:#206044;color:white}

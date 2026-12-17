@@ -6,10 +6,10 @@ import { withBasePath } from "@/lib/utils/basePath";
 
 /** Bundled Bifrost assets. These are the OSS values and the fallback for every
  * slot an enterprise deployment has not overridden. */
-const DEFAULT_LOGO_LIGHT = withBasePath("/bifrost-logo.webp");
-const DEFAULT_LOGO_DARK = withBasePath("/bifrost-logo-dark.webp");
-const DEFAULT_ICON_LIGHT = withBasePath("/bifrost-icon.webp");
-const DEFAULT_ICON_DARK = withBasePath("/bifrost-icon-dark.webp");
+const DEFAULT_LOGO_LIGHT = withBasePath("/pipe.svg");
+const DEFAULT_LOGO_DARK = withBasePath("/pipe-dark.svg");
+const DEFAULT_ICON_LIGHT = withBasePath("/pipe.png");
+const DEFAULT_ICON_DARK = withBasePath("/pipe.png");
 
 /**
  * Resolves a branding asset URL returned by the API against the current API
@@ -140,7 +140,7 @@ function toBrandingAssets(branding: BrandingState | undefined, isDark: boolean):
 		logoSrc: hasLogo ? resolveBrandingAssetUrl(branding!.logo_url) : isDark ? DEFAULT_LOGO_DARK : DEFAULT_LOGO_LIGHT,
 		iconSrc: hasIcon ? resolveBrandingAssetUrl(branding!.icon_url) : isDark ? DEFAULT_ICON_DARK : DEFAULT_ICON_LIGHT,
 		isCustom: Boolean(branding?.enabled),
-		logoAlt: branding?.enabled ? "" : "Bifrost",
+		logoAlt: branding?.enabled ? "" : "Pipe",
 	};
 }
 
