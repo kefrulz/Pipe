@@ -5659,6 +5659,48 @@ func raiseRetentionStatementTimeout(tx *gorm.DB) error {
 		AND current_setting('statement_timeout')::interval < ?::interval`, retentionStatementTimeout, retentionStatementTimeout).Error
 }
 
+// matViewCancelAfter is how long PauseMatViews lets a running refresh pass finish before it cancels it.
+const matViewCancelAfter = 5 * time.Second
+
+// PauseMatViews stops every replica from starting a materialized-view refresh pass until the returned
+// function is called, and cancels a pass that is already running after a few seconds. A cancelled
+// REFRESH ... CONCURRENTLY rolls back and the view keeps its previous contents. When the pause did cancel a
+// pass, the release starts one refresh in the background, since the next scheduled one may be hours away;
+// when it cancelled nothing, release only lifts the pause. It never fails the caller: when the pause cannot
+// be taken it logs and returns a function that does nothing. Stores without materialized views pause
+// nothing.
+func (s *RDBLogStore) PauseMatViews(ctx context.Context) (release func()) {
+	var cancelled atomic.Bool
+	unpause := PauseMatViewsForMigrations(ctx, s.db, s.logger, MatViewPauseOptions{CancelAfter: matViewCancelAfter, OnCancel: func() { cancelled.Store(true) }})
+	return func() {
+		unpause()
+		if cancelled.Load() {
+			s.refreshMatViewsOnce()
+		}
+	}
+}
+
+// matViewRekickGap is how recently a view must have been refreshed, by any replica, for refreshMatViewsOnce
+// to leave it alone. A pass that was cancelled did not record its view, so that view is refreshed.
+const matViewRekickGap = time.Minute
+
+// refreshMatViewsOnce runs one refresh pass in the background, bounded like a scheduled one.
+func (s *RDBLogStore) refreshMatViewsOnce() {
+	if s.matViewMaintenanceDisabled {
+		return
+	}
+	s.goMaintenance(func() {
+		ctx, cancel := s.maintenanceContext(), context.CancelFunc(func() {})
+		if s.matViewRefreshTimeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, s.matViewRefreshTimeout)
+		}
+		defer cancel()
+		if err := refreshMatViewsLimited(ctx, s.db, matViewRekickGap, s.matViewLimits); err != nil && s.logger != nil {
+			s.logger.Warn(fmt.Sprintf("logstore: refreshing the materialized views after a pause cancelled a pass failed: %s", err))
+		}
+	})
+}
+
 // RetentionInterval is hourly on Postgres, where the advisory lock makes idle replicas' ticks one cheap probe.
 func (s *RDBLogStore) RetentionInterval() time.Duration {
 	if s.db.Dialector.Name() == "postgres" {
@@ -5868,6 +5910,9 @@ func (s *RDBLogStore) BatchCreateAgentLogsIfNotExists(ctx context.Context, entri
 	}
 	inserted := make([]string, 0, len(entries))
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if s.db.Dialector.Name() == "postgres" {
+			tx = tx.Omit("inc_number")
+		}
 		for _, entry := range entries {
 			if entry == nil {
 				continue
@@ -6575,7 +6620,11 @@ func (s *RDBLogStore) DeleteAgentLogs(ctx context.Context, ids []string) error {
 
 // CreateMCPToolLog inserts a new MCP tool log entry into the database.
 func (s *RDBLogStore) CreateMCPToolLog(ctx context.Context, entry *MCPToolLog) error {
-	return s.db.WithContext(ctx).Create(entry).Error
+	db := s.db.WithContext(ctx)
+	if s.db.Dialector.Name() == "postgres" {
+		db = db.Omit("inc_number")
+	}
+	return db.Create(entry).Error
 }
 
 // BatchCreateMCPToolLogsIfNotExists inserts multiple MCP tool log entries in a single transaction.
@@ -6586,7 +6635,11 @@ func (s *RDBLogStore) BatchCreateMCPToolLogsIfNotExists(ctx context.Context, ent
 		return nil
 	}
 	batchSize, _ := insertBatchSize(s.db, &MCPToolLog{})
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
+	db := s.db.WithContext(ctx)
+	if s.db.Dialector.Name() == "postgres" {
+		db = db.Omit("inc_number")
+	}
+	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},
 		DoNothing: true,
 	}).CreateInBatches(&entries, batchSize).Error

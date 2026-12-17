@@ -18,6 +18,7 @@ import (
 // endpoint's pricing formula, recorded here broken down.
 type RelayLog struct {
 	ID        string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
+	IncNumber *int64    `gorm:"column:inc_number" json:"inc_number,omitempty"` // Insert-order number from the table's own sequence on PostgreSQL; NULL on rows from before the column existed
 	Timestamp time.Time `gorm:"index:idx_relay_logs_timestamp;not null" json:"timestamp"`
 	CreatedAt time.Time `gorm:"index:idx_relay_logs_created_at;not null;autoCreateTime:false;default:CURRENT_TIMESTAMP" json:"created_at"`
 
@@ -522,6 +523,9 @@ func (s *RDBLogStore) BatchCreateRelayLogsIfNotExists(ctx context.Context, entri
 	}
 	inserted := make([]string, 0, len(entries))
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if s.db.Dialector.Name() == "postgres" {
+			tx = tx.Omit("inc_number")
+		}
 		for _, entry := range entries {
 			if entry == nil {
 				continue

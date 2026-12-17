@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/framework/postgresconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -1786,4 +1787,175 @@ func TestObjectStoreIDColumnMigration_Postgres(t *testing.T) {
 	for _, model := range objectStoreIDColumnModels {
 		assert.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is added on Postgres", model)
 	}
+}
+
+// incNumberModels is the model of each table incNumberStep covers.
+var incNumberModels = map[string]any{"mcp_tool_logs": &MCPToolLog{}, "agent_logs": &AgentLog{}, "relay_logs": &RelayLog{}}
+
+// forgetIncNumberMigrations clears the ledger rows of the inc_number steps so a test can run them again.
+func forgetIncNumberMigrations(db *gorm.DB) {
+	for table := range incNumberModels {
+		db.Exec("DELETE FROM migrations WHERE id = ?", table+"_add_inc_number_column")
+	}
+}
+
+// runIncNumberSteps runs the inc_number step of each table in order and stops at the first error.
+func runIncNumberSteps(ctx context.Context, db *gorm.DB) error {
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		if err := incNumberStep(table, incNumberModels[table]).run(ctx, db, testLogger{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestMigrationAddIncNumberToLogTables_Postgres pins that the three log tables from before the column gain a
+// nullable inc_number fed by a sequence of their own, keep their rows with a NULL number, number the rows
+// written after it, survive a second run, and that the rollback takes the default, the sequence and the column
+// away again.
+func TestMigrationAddIncNumberToLogTables_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	drop := func() {
+		for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+			db.Exec("DROP TABLE IF EXISTS " + table + " CASCADE")
+		}
+	}
+	drop()
+	t.Cleanup(drop)
+	db.Exec("CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)")
+	forgetIncNumberMigrations(db)
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		require.NoError(t, db.Exec("CREATE TABLE "+table+" (id VARCHAR(255) PRIMARY KEY)").Error)
+		require.NoError(t, db.Exec("INSERT INTO "+table+" (id) VALUES ('existing')").Error)
+	}
+
+	ctx := context.Background()
+	require.NoError(t, runIncNumberSteps(ctx, db))
+	forgetIncNumberMigrations(db)
+	require.NoError(t, runIncNumberSteps(ctx, db), "the migration is idempotent")
+
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		var sequence string
+		require.NoError(t, db.Raw("SELECT COALESCE(pg_get_serial_sequence(?, 'inc_number'), '')", table).Scan(&sequence).Error)
+		require.Contains(t, sequence, table+"_inc_number_seq", "the sequence is owned by the column")
+
+		var existing *int64
+		require.NoError(t, db.Raw("SELECT inc_number FROM "+table+" WHERE id = 'existing'").Scan(&existing).Error)
+		require.Nil(t, existing, "the row from before the column has no number, and nothing was backfilled")
+
+		require.NoError(t, db.Exec("INSERT INTO "+table+" (id) VALUES ('new1'), ('new2')").Error)
+		var numbers []int64
+		require.NoError(t, db.Raw("SELECT inc_number FROM "+table+" WHERE id LIKE 'new%' ORDER BY inc_number").Scan(&numbers).Error)
+		require.Len(t, numbers, 2)
+		require.Less(t, numbers[0], numbers[1], "new rows are numbered in insert order")
+	}
+
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	defer tx.Rollback()
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		require.NoError(t, incNumberMigration(ctx, testLogger{}, table, incNumberModels[table]).Rollback(tx))
+	}
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		var columns int
+		require.NoError(t, tx.Raw("SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = 'inc_number'", table).Scan(&columns).Error)
+		require.Zero(t, columns, "rollback drops the column of %s", table)
+		var sequences int
+		require.NoError(t, tx.Raw("SELECT count(*) FROM pg_class WHERE relkind = 'S' AND relnamespace = to_regnamespace(current_schema()) AND relname = ?", table+"_inc_number_seq").Scan(&sequences).Error)
+		require.Zero(t, sequences, "rollback drops the sequence of %s", table)
+	}
+}
+
+// TestMigrationAddIncNumberToLogTables_SQLite pins that the column is added without a sequence, rows are
+// kept, and a second run changes nothing. SQLite's cut uses the row id, as it does for logs.
+func TestMigrationAddIncNumberToLogTables_SQLite(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "migrations.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		require.NoError(t, db.Exec("CREATE TABLE "+table+" (id TEXT PRIMARY KEY)").Error)
+		require.NoError(t, db.Exec("INSERT INTO "+table+" (id) VALUES ('existing')").Error)
+	}
+	ctx := context.Background()
+	require.NoError(t, runIncNumberSteps(ctx, db))
+	require.NoError(t, runIncNumberSteps(ctx, db), "the migration is idempotent")
+	for _, model := range []any{&MCPToolLog{}, &AgentLog{}, &RelayLog{}} {
+		require.True(t, db.Migrator().HasColumn(model, "IncNumber"))
+	}
+	var count int64
+	require.NoError(t, db.Table("relay_logs").Count(&count).Error)
+	require.Equal(t, int64(1), count)
+}
+
+// TestIncNumberIndexesAreInThePerformanceBuilder pins that every log table's btree on inc_number is built by
+// the background builder, which is what keeps the migration and the boot from waiting on a large table, and
+// that the usage sync checks the index of each table it reads.
+func TestIncNumberIndexesAreInThePerformanceBuilder(t *testing.T) {
+	built := map[string]string{}
+	for _, idx := range performanceIndexes {
+		built[idx.name] = idx.table
+		if strings.Contains(idx.sql, "(inc_number)") {
+			require.Contains(t, idx.sql, "CREATE INDEX CONCURRENTLY IF NOT EXISTS", idx.name)
+			require.NotContains(t, idx.sql, "WHERE", "%s is not partial: the first round reads the rows without a number", idx.name)
+		}
+	}
+	// The builder stops at the first failed index, so these go last: a failed build on logs must not block
+	// the indexes of other features after it.
+	for _, idx := range performanceIndexes[len(performanceIndexes)-4:] {
+		require.Contains(t, idx.sql, "(inc_number)", "%s is among the last four", idx.name)
+	}
+	assert.Equal(t, "logs", built["idx_logs_inc_number"])
+	assert.Equal(t, "mcp_tool_logs", built["idx_mcp_logs_inc_number"])
+	assert.Equal(t, "agent_logs", built["idx_agent_logs_inc_number"])
+	assert.Equal(t, "relay_logs", built["idx_relay_logs_inc_number"])
+	for _, source := range usageSources {
+		assert.Equal(t, source.table, built[usageIndexes[source.table]], "the sync checks an index on %s", source.table)
+	}
+}
+
+// TestMigrationAddIncNumberToLogTablesBoundsLockWait pins the boot behaviour on a busy table: a read that
+// holds relay_logs makes the step fail on its own 5 s lock_timeout, as a lock-not-available error the step
+// retry recognises, instead of queueing for the lock and stalling every query behind it. Each table is its own
+// transaction, so the tables before the blocked one are already committed and hold no lock, and the blocked
+// step succeeds once the read ends.
+func TestMigrationAddIncNumberToLogTablesBoundsLockWait(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	drop := func() {
+		for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+			db.Exec("DROP TABLE IF EXISTS " + table + " CASCADE")
+		}
+	}
+	drop()
+	t.Cleanup(drop)
+	db.Exec("CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)")
+	forgetIncNumberMigrations(db)
+	for _, table := range []string{"mcp_tool_logs", "agent_logs", "relay_logs"} {
+		require.NoError(t, db.Exec("CREATE TABLE "+table+" (id VARCHAR(255) PRIMARY KEY)").Error)
+	}
+
+	holder := db.Begin()
+	require.NoError(t, holder.Error)
+	require.NoError(t, holder.Exec("SELECT 1 FROM relay_logs LIMIT 1").Error)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	started := time.Now()
+	err := runIncNumberSteps(ctx, db)
+	elapsed := time.Since(started)
+	require.NoError(t, holder.Rollback().Error)
+
+	require.Error(t, err, "the migration must not wait out a held table lock")
+	require.True(t, postgresconn.IsLockNotAvailableError(err), "the step retry must recognise it: %v", err)
+	require.Less(t, elapsed, 15*time.Second)
+	require.True(t, db.Migrator().HasColumn("mcp_tool_logs", "inc_number"), "the tables before the blocked one are committed on their own")
+	require.True(t, db.Migrator().HasColumn("agent_logs", "inc_number"))
+	require.False(t, db.Migrator().HasColumn("relay_logs", "inc_number"))
+
+	require.NoError(t, runIncNumberSteps(context.Background(), db))
+	require.True(t, db.Migrator().HasColumn("relay_logs", "inc_number"))
 }

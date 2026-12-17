@@ -362,6 +362,9 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_add_object_store_id_column"}, run: migrationAddObjectStoreIDColumn},
 	{IDs: []string{"relay_logs_widen_job_id"}, run: migrationRelayLogWidenJobID},
 	{IDs: []string{"logs_add_safeguards_column"}, run: migrationAddSafeguardsColumn},
+	incNumberStep("mcp_tool_logs", &MCPToolLog{}),
+	incNumberStep("agent_logs", &AgentLog{}),
+	incNumberStep("relay_logs", &RelayLog{}),
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -3167,6 +3170,31 @@ var performanceIndexes = []performanceIndexDef{
 		name:  "idx_relay_logs_agent_correlation_id",
 		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_relay_logs_agent_correlation_id ON relay_logs(agent_correlation_id) WHERE agent_correlation_id IS NOT NULL",
 	},
+	// Every logs table has a btree on inc_number. The usage sync reads logs, mcp_tool_logs and relay_logs by
+	// ranges of it, and without the index a read above a cut is a scan of the whole table. agent_logs has
+	// the column and index by the same rule, though A2A calls are not billed and the sync does not read
+	// it. A plain index, not a partial one: the first round also reads the rows with no number. The sync
+	// refuses to run until the three it reads are valid (see CheckUsageIndexes).
+	{
+		table: "logs",
+		name:  "idx_logs_inc_number",
+		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_inc_number ON logs(inc_number)",
+	},
+	{
+		table: "mcp_tool_logs",
+		name:  "idx_mcp_logs_inc_number",
+		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mcp_logs_inc_number ON mcp_tool_logs(inc_number)",
+	},
+	{
+		table: "agent_logs",
+		name:  "idx_agent_logs_inc_number",
+		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_agent_logs_inc_number ON agent_logs(inc_number)",
+	},
+	{
+		table: "relay_logs",
+		name:  "idx_relay_logs_inc_number",
+		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_relay_logs_inc_number ON relay_logs(inc_number)",
+	},
 }
 
 // ensurePerformanceIndexes checks whether each performance GIN index exists and is
@@ -4938,6 +4966,78 @@ func migrationAddLogIncNumberColumn(ctx context.Context, db *gorm.DB, logger sch
 		return fmt.Errorf("error while adding log inc_number column: %s", err.Error())
 	}
 	return nil
+}
+
+// incNumberStep gives one log table besides logs the insert-order number logs got in
+// migrationAddLogIncNumberColumn, the same way: a nullable column, a sequence of its own owned by the column,
+// and the sequence as the column default. Every logs table has one. The usage sync reads mcp_tool_logs and
+// relay_logs by ranges of it, and does not read agent_logs, whose A2A calls are not billed. Existing rows stay
+// NULL, so no table is rewritten and no row is backfilled. The btree index on the column is built concurrently
+// in the background (see performanceIndexes), so this migration never waits on a large table.
+//
+// Each table is its own step and transaction, so the ACCESS EXCLUSIVE lock of one table is released before
+// the next table is touched, and a busy table fails only its own step.
+func incNumberStep(table string, model any) migrationStep {
+	id := table + "_add_inc_number_column"
+	return migrationStep{
+		IDs: []string{id},
+		run: func(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+			logger.Info("[logstore] starting migration %s", id)
+			defer logger.Info("[logstore] finished migration %s", id)
+			opts := *migrator.DefaultOptions
+			opts.UseTransaction = true
+			if err := migrator.New(db, &opts, []*migrator.Migration{incNumberMigration(ctx, logger, table, model)}).Migrate(); err != nil {
+				return fmt.Errorf("error while adding inc_number to %s: %w", table, err)
+			}
+			return nil
+		},
+	}
+}
+
+// incNumberMigration is the migration of incNumberStep, apart from the runner so a test can run its rollback.
+// The statements need the lock only for a moment, and boundDDLLockWait fails the step instead of queueing
+// behind a long query on a busy table.
+func incNumberMigration(ctx context.Context, logger schemas.Logger, table string, model any) *migrator.Migration {
+	return &migrator.Migration{
+		ID: table + "_add_inc_number_column",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, model, "IncNumber"); err != nil {
+				return err
+			}
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			if err := tx.Exec(fmt.Sprintf("CREATE SEQUENCE IF NOT EXISTS %s_inc_number_seq", table)).Error; err != nil {
+				return fmt.Errorf("failed to create %s_inc_number_seq: %w", table, err)
+			}
+			if err := tx.Exec(fmt.Sprintf("ALTER SEQUENCE %[1]s_inc_number_seq OWNED BY %[1]s.inc_number", table)).Error; err != nil {
+				return fmt.Errorf("failed to set %s_inc_number_seq ownership: %w", table, err)
+			}
+			if err := tx.Exec(fmt.Sprintf("ALTER TABLE %[1]s ALTER COLUMN inc_number SET DEFAULT nextval('%[1]s_inc_number_seq')", table)).Error; err != nil {
+				return fmt.Errorf("failed to set the %s inc_number default: %w", table, err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			if tx.Dialector.Name() == "postgres" {
+				if err := tx.Exec(fmt.Sprintf("ALTER TABLE %s ALTER COLUMN inc_number DROP DEFAULT", table)).Error; err != nil {
+					return fmt.Errorf("failed to drop the %s inc_number default: %w", table, err)
+				}
+				if err := tx.Exec(fmt.Sprintf("DROP SEQUENCE IF EXISTS %s_inc_number_seq", table)).Error; err != nil {
+					return fmt.Errorf("failed to drop %s_inc_number_seq: %w", table, err)
+				}
+			}
+			return dropColumnIfExists(tx, logger, model, "IncNumber")
+		},
+	}
 }
 
 // migrationRecreateFilterUsersMatView drops mv_filter_users so ensureMatViews

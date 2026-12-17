@@ -11,6 +11,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/usageticket"
 
 	"gorm.io/gorm"
 )
@@ -533,6 +534,7 @@ type Log struct {
 	SessionTotalTokens int64   `gorm:"-" json:"session_total_tokens,omitempty"`
 
 	DeferredGuardrail       *schemas.DeferredGuardrailResult `gorm:"-" json:"-"` // Transient: pending output-monitor guardrail result; the writer holds the row until it completes
+	UsageClaim              *usageticket.Claim               `gorm:"-" json:"-"` // Transient: set while the row is parked; the logging plugin releases the usage sync's hold on the request when the row reaches the writer queue
 	RealtimeInputCorrection *RealtimeInputCorrection         `gorm:"-" json:"-"` // Transient: merge one late transcript into the latest offloaded payload
 	ContentDropped          bool                             `gorm:"-" json:"-"` // Transient: with ContentHidden, content logging is off and not retained, so the hybrid store uploads nothing for this entry (content_hidden alone means retained in object storage)
 
@@ -1871,6 +1873,7 @@ type AgentLogOperationResult struct {
 // request and response bodies.
 type AgentLog struct {
 	ID        string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
+	IncNumber *int64    `gorm:"column:inc_number" json:"inc_number,omitempty"` // Insert-order number from the table's own sequence on PostgreSQL; NULL on rows from before the column existed
 	Timestamp time.Time `gorm:"index:idx_agent_logs_timestamp;not null" json:"timestamp"`
 	CreatedAt time.Time `gorm:"index:idx_agent_logs_created_at;not null;autoCreateTime:false;default:CURRENT_TIMESTAMP" json:"created_at"`
 
@@ -2069,6 +2072,7 @@ type MCPToolLog struct {
 	RateLimitIDs      *string `gorm:"type:text" json:"-"` // JSON serialized []string
 
 	ID                 string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
+	IncNumber          *int64    `gorm:"column:inc_number" json:"inc_number,omitempty"`                                                             // Insert-order number from the table's own sequence on PostgreSQL; NULL on rows from before the column existed
 	RequestID          string    `gorm:"type:varchar(255);column:request_id;index:idx_mcp_logs_request_id" json:"request_id,omitempty"`             // The original request ID from context
 	LLMRequestID       *string   `gorm:"type:varchar(255);column:llm_request_id;index:idx_mcp_logs_llm_request_id" json:"llm_request_id,omitempty"` // Links to the LLM request that triggered this tool call
 	SessionID          *string   `gorm:"type:varchar(255);index:idx_mcp_logs_session_id,where:session_id IS NOT NULL" json:"session_id,omitempty"`

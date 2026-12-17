@@ -415,7 +415,8 @@ func (s *ClickHouseLogStore) BatchCreateAgentLogsIfNotExists(ctx context.Context
 		if len(missing) == 0 {
 			return nil
 		}
-		if err := s.db.WithContext(ctx).Create(&missing).Error; err != nil {
+		// Omit inc_number so ClickHouse's DEFAULT generateSnowflakeID() fires.
+		if err := s.db.WithContext(ctx).Omit("inc_number").Create(&missing).Error; err != nil {
 			return err
 		}
 		for _, entry := range missing {
@@ -2033,7 +2034,8 @@ func (s *ClickHouseLogStore) BatchCreateRelayLogsIfNotExists(ctx context.Context
 		if len(missing) == 0 {
 			return nil
 		}
-		if err := s.db.WithContext(ctx).Create(&missing).Error; err != nil {
+		// Omit inc_number so ClickHouse's DEFAULT generateSnowflakeID() fires.
+		if err := s.db.WithContext(ctx).Omit("inc_number").Create(&missing).Error; err != nil {
 			return err
 		}
 		for _, entry := range missing {
