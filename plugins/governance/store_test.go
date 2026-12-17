@@ -3995,3 +3995,31 @@ func TestDeleteConfigRacingSeedKeepsPairs(t *testing.T) {
 		}
 	}
 }
+
+// TestRangeOwnersVisitsTheStoredEntities checks that RangeOwners hands over the stored pointers, not
+// copies, so a walk over the configuration does not duplicate it.
+func TestRangeOwnersVisitsTheStoredEntities(t *testing.T) {
+	gs := &LocalGovernanceStore{}
+	team := &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}
+	customer := &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}
+	vk := &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "key"}
+	provider := &configstoreTables.TableProvider{Name: "openai"}
+	gs.teams.Store(team.ID, team)
+	gs.customers.Store(customer.ID, customer)
+	gs.virtualKeysByID.Store(vk.ID, vk)
+	gs.providers.Store(provider.Name, provider)
+
+	// Interface keys holding pointers compare by address, so a copy with equal contents is not found.
+	visits := 0
+	seen := map[any]bool{}
+	gs.RangeOwners(func(owner any) {
+		visits++
+		seen[owner] = true
+	})
+
+	require.Equal(t, 4, visits)
+	require.True(t, seen[team], "team was not visited as the stored pointer")
+	require.True(t, seen[customer], "customer was not visited as the stored pointer")
+	require.True(t, seen[vk], "virtual key was not visited as the stored pointer")
+	require.True(t, seen[provider], "provider was not visited as the stored pointer")
+}

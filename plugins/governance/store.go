@@ -1485,6 +1485,36 @@ func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *Governan
 	}
 }
 
+// RangeOwners calls fn with every virtual key, team, customer, model config and provider the store
+// holds, as stored and without copying them, so a walk that only needs IDs and names (which owner a
+// counter belongs to) does not duplicate the configuration the way GetGovernanceData does. fn must not
+// change or keep what it is given. A model config indexed under two keys is visited once per key.
+func (gs *LocalGovernanceStore) RangeOwners(fn func(owner any)) {
+	for _, owners := range []*sync.Map{&gs.virtualKeysByID, &gs.teams, &gs.customers, &gs.modelConfigs, &gs.providers} {
+		owners.Range(func(_, value any) bool {
+			fn(value)
+			return true
+		})
+	}
+}
+
+// RangeCounters calls budget and rateLimit for every counter the store holds, without copying them. Usage
+// updates replace a counter with a clone, so the callbacks must not change or keep what they are given.
+func (gs *LocalGovernanceStore) RangeCounters(budget func(*configstoreTables.TableBudget), rateLimit func(*configstoreTables.TableRateLimit)) {
+	gs.budgets.Range(func(_, value any) bool {
+		if b, ok := value.(*configstoreTables.TableBudget); ok && b != nil {
+			budget(b)
+		}
+		return true
+	})
+	gs.rateLimits.Range(func(_, value any) bool {
+		if r, ok := value.(*configstoreTables.TableRateLimit); ok && r != nil {
+			rateLimit(r)
+		}
+		return true
+	})
+}
+
 // GetVirtualKey retrieves a virtual key by its value (lock-free) with all relationships preloaded.
 // A VK can be reachable under two keys: its current value and, during the
 // rotation grace period, its previous value. The matched key decides validity.
@@ -2961,6 +2991,7 @@ func (gs *LocalGovernanceStore) GetCustomerName(ctx context.Context, customerID 
 // rather than replaying one reset per elapsed window, and applying the returned
 // target makes an immediate re-evaluation return nil, so a target can never be
 // perpetually due (issue #4851 class).
+// The usage sync reads a budget's window start from LastReset, so keep it equal to the window start.
 func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.TableBudget, now time.Time) *time.Time {
 	if budget == nil || budget.ResetDuration == "" || configstoreTables.IsNeverResetDuration(budget.ResetDuration) {
 		return nil
@@ -3031,6 +3062,65 @@ func (gs *LocalGovernanceStore) ResetBudgetUsageInMemory(ctx context.Context, bu
 	gs.LastDBUsagesBudgetsMu.Unlock()
 	gs.logger.Debug(fmt.Sprintf("Reset budget %s usage on operator request (boundary unchanged at %s)", budgetID, reset.LastReset))
 	return reset, true
+}
+
+// SetBudgetUsageInMemory installs usage as both the budget's current usage and
+// its database baseline, so this node contributes a delta of zero to the
+// cluster total. It is the "set" counterpart of ResetBudgetUsageInMemory and
+// leaves the reset boundary alone. The reset generation moves too, so a dump
+// that snapshotted the old value cannot write it back.
+//
+// Returns false when the budget is unknown.
+func (gs *LocalGovernanceStore) SetBudgetUsageInMemory(ctx context.Context, budgetID string, usage float64) bool {
+	gs.LastDBUsagesBudgetsMu.Lock()
+	defer gs.LastDBUsagesBudgetsMu.Unlock()
+	if _, ok := gs.RebaseBudget(ctx, budgetID, usage, nil); !ok {
+		return false
+	}
+	gs.LastDBUsagesBudgets[budgetID] = usage
+	gs.markBudgetResetLocked(budgetID)
+	return true
+}
+
+// SetRateLimitUsageInMemory installs token and request usage as both the rate
+// limit's current counters and their database baselines, leaving the window
+// boundaries alone. A negative argument leaves that counter untouched, which
+// lets a caller rebuild one dimension of a limit that only configures one.
+//
+// Returns false when the rate limit is unknown.
+func (gs *LocalGovernanceStore) SetRateLimitUsageInMemory(ctx context.Context, rateLimitID string, tokens, requests int64) bool {
+	// Requests before tokens, the order every holder of both locks uses.
+	gs.LastDBUsagesRateLimitsRequestsMu.Lock()
+	defer gs.LastDBUsagesRateLimitsRequestsMu.Unlock()
+	gs.LastDBUsagesRateLimitsTokensMu.Lock()
+	defer gs.LastDBUsagesRateLimitsTokensMu.Unlock()
+	for {
+		raw, exists := gs.rateLimits.Load(rateLimitID)
+		if !exists || raw == nil {
+			return false
+		}
+		old, ok := raw.(*configstoreTables.TableRateLimit)
+		if !ok || old == nil {
+			return false
+		}
+		clone := *old
+		if tokens >= 0 {
+			clone.TokenCurrentUsage = tokens
+		}
+		if requests >= 0 {
+			clone.RequestCurrentUsage = requests
+		}
+		if gs.rateLimits.CompareAndSwap(rateLimitID, raw, &clone) {
+			if tokens >= 0 {
+				gs.LastDBUsagesTokensRateLimits[rateLimitID] = tokens
+			}
+			if requests >= 0 {
+				gs.LastDBUsagesRequestsRateLimits[rateLimitID] = requests
+			}
+			gs.markRateLimitResetLocked(rateLimitID)
+			return true
+		}
+	}
 }
 
 // AdoptCalendarAlignmentInMemory re-anchors a budget onto the calendar grid when
@@ -3150,6 +3240,7 @@ func (gs *LocalGovernanceStore) ResetExpiredBudgetsInMemory(ctx context.Context,
 // same instant from the same persisted row. See budgetResetTarget for why that
 // matters; the two must stay in step because a rate limit and a budget on the
 // same owner are expected to roll over together.
+// The usage sync reads each window start from TokenLastReset and RequestLastReset, so keep them exact.
 func (gs *LocalGovernanceStore) rateLimitResetTarget(resetDuration *string, calendarAligned bool, anchor, lastReset time.Time, now time.Time) *time.Time {
 	if resetDuration == nil || configstoreTables.IsNeverResetDuration(*resetDuration) {
 		return nil
