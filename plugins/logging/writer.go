@@ -146,6 +146,9 @@ type writeQueueEntry struct {
 	// queuedBytes is what this entry added to LoggerPlugin.queuedLogBytes when it
 	// was queued; the batch writer subtracts it when it takes the entry.
 	queuedBytes int64
+	// flushed marks a FlushWrites request: the writer flushes its batch as soon
+	// as it holds the marker and closes the channel once the batch is written.
+	flushed chan struct{}
 }
 
 // batchWriter is the single writer goroutine that drains the write queue
@@ -216,8 +219,12 @@ func (p *LoggerPlugin) batchWriter() {
 			p.queuedLogBytes.Add(-entry.queuedBytes)
 			batch = append(batch, entry)
 			batchBytes += estimateWriteQueueEntrySize(entry)
-			if len(batch) >= writerConfig.MaxBatchSize || batchBytes >= writerConfig.MaxBatchBytes {
+			if len(batch) >= writerConfig.MaxBatchSize || batchBytes >= writerConfig.MaxBatchBytes || entry.flushed != nil {
 				flush()
+				// A marker always flushes the batch the moment it arrives, so it is the only one in the batch.
+				if entry.flushed != nil && p.batchCtx.Err() == nil {
+					close(entry.flushed)
+				}
 				if p.batchCtx.Err() != nil {
 					// Cancelled during the flush: do not race the Done case below
 					// against a still-busy queue, hand off now.
@@ -758,6 +765,11 @@ func (p *LoggerPlugin) cleanupStalePendingLogs() {
 		if pending, ok := value.(*pendingInjectEntries); ok {
 			if pending.createdAt.Before(cutoff) {
 				p.pendingLogsToInject.Delete(key)
+				pending.mu.Lock()
+				for _, entry := range pending.entries {
+					releaseUsageClaim(entry)
+				}
+				pending.mu.Unlock()
 			}
 		}
 		return true
@@ -821,6 +833,11 @@ func (p *LoggerPlugin) cleanupStalePendingLogs() {
 		if pending, ok := value.(*pendingRelayInjectEntries); ok {
 			if pending.createdAt.Before(cutoff) {
 				p.pendingRelayLogsToInject.Delete(key)
+				pending.mu.Lock()
+				for _, item := range pending.entries {
+					item.claim.Unpark()
+				}
+				pending.mu.Unlock()
 			}
 		}
 		return true
@@ -962,6 +979,7 @@ func (p *LoggerPlugin) claimStaleMCPEntry(key any) (*logstore.MCPToolLog, bool) 
 // from cascading into request handling goroutines.
 func (p *LoggerPlugin) enqueueLogEntry(entry *logstore.Log, callback func(entry *logstore.Log)) {
 	if p.closed.Load() {
+		releaseUsageClaim(entry)
 		return
 	}
 	// A row under gateway safeguard review waits for its verdicts. It is held with the
@@ -1088,6 +1106,9 @@ func (p *LoggerPlugin) sendLogToQueue(entry *writeQueueEntry) (queued bool) {
 	if row == nil {
 		row = entry.logUpdate
 	}
+	// Released after the send, queued or dropped, so a usage sync that sees the claim gone also finds the
+	// row ahead of its flush marker.
+	defer releaseUsageClaim(row)
 	p.prepareLogForQueue(row)
 	entry.queuedBytes = int64(estimateLogEntrySize(row))
 	if total := p.queuedLogBytes.Add(entry.queuedBytes); total > int64(p.writerConfig.MaxBatchBytes) && total != entry.queuedBytes {

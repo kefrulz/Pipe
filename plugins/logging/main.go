@@ -29,6 +29,7 @@ import (
 	"github.com/maximhq/bifrost/framework/overhead"
 	"github.com/maximhq/bifrost/framework/passthroughparse"
 	"github.com/maximhq/bifrost/framework/streaming"
+	"github.com/maximhq/bifrost/framework/usageticket"
 )
 
 const (
@@ -2218,6 +2219,9 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		p.logger.Error("context is nil in PostLLMHook")
 		return result, bifrostErr, nil
 	}
+	// Whatever this hook does with the request, the usage sync's hold on its charge ends when the hook
+	// returns, unless a row it parked still holds it (see usageticket.Claim).
+	defer usageticket.End(ctx)
 	requestID, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
 	if !ok || requestID == "" {
 		p.logger.Error("request-id not found in context or is empty")
@@ -2542,6 +2546,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	if nodeID, _ := p.clusterNodeID.Load().(string); nodeID != "" {
 		entry.ClusterNodeID = &nodeID
 	}
+	// budget_ids and rate_limit_ids are the usage sync's only record of who was charged.
 	if budgetIDs, ok := ctx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs).([]string); ok && len(budgetIDs) > 0 {
 		entry.BudgetIDsParsed = budgetIDs
 	}
@@ -3039,6 +3044,9 @@ drainQueue:
 // Multiple entries per traceID are supported (e.g. fallback/retry attempts within the same trace).
 func (p *LoggerPlugin) storeOrEnqueueEntry(ctx *schemas.BifrostContext, entry *logstore.Log, callback func(entry *logstore.Log)) {
 	entry.MetadataParsed = mergeClientDisconnectMetadata(entry.MetadataParsed, ctx)
+	// The row holds the request's usage claim until it reaches the writer queue (see sendLogToQueue).
+	entry.UsageClaim = usageticket.ClaimOf(ctx)
+	entry.UsageClaim.Park()
 	policy := p.resolveContentPolicy(ctx)
 	// ContentHidden marks entries whose content the API/UI never serves back —
 	// both the retained-in-object-storage case and the dropped-entirely case.
@@ -3882,6 +3890,8 @@ func (p *LoggerPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 		p.logger.Error("context is nil in PostMCPHook")
 		return resp, bifrostErr, nil
 	}
+	// The tool log is queued before this hook returns, so the usage sync's hold ends with it.
+	defer usageticket.End(ctx)
 
 	// Skip non tool-execute envelopes (Ping/ListTools). The MCP gate stamps
 	// MCPRequestType on both the success response and the error, so a single check
